@@ -285,49 +285,120 @@ class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 }
 
+// MARK: - UI
+
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
+struct ControlTile: View {
+    let title: String
+    let icon: String
+    var hint: String? = nil
+    var active: Bool = false
+    var tint: Color = .mint
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.title2)
+            Text(title).font(.footnote).bold()
+            if let hint = hint {
+                Text(hint).font(.caption2).opacity(0.6)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 84)
+        .foregroundColor(active ? .black : .white)
+        .background(active ? tint : Color.white.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+    }
+}
+
+struct SpeedGauge: View {
+    let speed: Int
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .trim(from: 0, to: 0.75)
+                .stroke(Color.white.opacity(0.10),
+                        style: StrokeStyle(lineWidth: 18, lineCap: .round))
+                .rotationEffect(.degrees(135))
+            Circle()
+                .trim(from: 0, to: 0.75 * CGFloat(speed) / 31)
+                .stroke(LinearGradient(colors: [.mint, .yellow, .orange],
+                                       startPoint: .leading, endPoint: .trailing),
+                        style: StrokeStyle(lineWidth: 18, lineCap: .round))
+                .rotationEffect(.degrees(135))
+                .animation(.easeOut(duration: 0.15), value: speed)
+            VStack(spacing: 0) {
+                Text("\(speed)")
+                    .font(.system(size: 64, weight: .heavy, design: .rounded))
+                    .foregroundColor(.white)
+                Text("SPEED  /  31")
+                    .font(.caption).bold().foregroundColor(.white.opacity(0.6))
+            }
+        }
+        .frame(width: 220, height: 220)
+    }
+}
+
 struct ContentView: View {
     @StateObject var tm = TrainManager()
     @State private var whistleDown = false
 
     var body: some View {
-        VStack(spacing: 12) {
-            Text("READING & NORTHERN #425")
-                .font(.headline).bold().foregroundColor(.white)
-            Text(tm.trainStatus)
-                .foregroundColor(tm.connected ? .green : .orange)
-                .font(.subheadline)
-            Text(tm.controllerStatus).foregroundColor(.gray).font(.caption)
-            Text(tm.debugLog).foregroundColor(.yellow).font(.caption2)
+        ScrollView {
+            VStack(spacing: 16) {
+                header
+                VStack(spacing: 16) {
+                SpeedGauge(speed: tm.speed)
+                    .padding(.top, 4)
 
-            Text("SPEED: \(tm.speed) / 31")
-                .font(.title).bold().foregroundColor(.mint)
-                .padding(.vertical, 10).padding(.horizontal, 20)
-                .background(Color.black.opacity(0.4)).cornerRadius(10)
+                Slider(value: Binding(
+                    get: { Double(tm.speed) },
+                    set: { tm.setSpeed(Int($0)) }
+                ), in: 0...31, step: 1)
+                .tint(.mint)
+                .padding(.horizontal, 8)
 
-            Slider(value: Binding(
-                get: { Double(tm.speed) },
-                set: { tm.setSpeed(Int($0)) }
-            ), in: 0...31, step: 1)
-            .padding(.horizontal)
+                HStack(spacing: 12) {
+                    Button { tm.setDirection(2) } label: {
+                        ControlTile(title: "Reverse", icon: "arrow.backward.circle.fill",
+                                    hint: "LB", active: tm.direction == 2, tint: .orange)
+                    }
+                    Button { tm.setDirection(1) } label: {
+                        ControlTile(title: "Forward", icon: "arrow.forward.circle.fill",
+                                    hint: "RB", active: tm.direction == 1, tint: .green)
+                    }
+                }
 
-            HStack(spacing: 12) {
-                Button("FORWARD (RB)") { tm.setDirection(1) }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(tm.direction == 1 ? Color.green : Color.blue.opacity(0.5))
-                    .foregroundColor(.white).cornerRadius(8)
-                Button("REVERSE (LB)") { tm.setDirection(2) }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(tm.direction == 2 ? Color.orange : Color.blue.opacity(0.5))
-                    .foregroundColor(.white).cornerRadius(8)
-            }.padding(.horizontal)
+                Button { tm.emergencyStop() } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.octagon.fill").font(.title2)
+                        Text("EMERGENCY STOP").bold()
+                        Text("B").font(.caption).opacity(0.7)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 60)
+                    .foregroundColor(.white)
+                    .background(Color.red)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
 
-            Button("EMERGENCY STOP (B)") { tm.emergencyStop() }
-                .frame(maxWidth: .infinity).padding(.vertical, 12)
-                .background(Color.red).foregroundColor(.white).bold().cornerRadius(8)
-                .padding(.horizontal)
-
-            HStack(spacing: 12) {
-                Button("WHISTLE (RT)") {}
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                    GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                    Button {} label: {
+                        ControlTile(title: "Whistle", icon: "speaker.wave.3.fill",
+                                    hint: "RT (hold)", active: whistleDown, tint: .cyan)
+                    }
                     .simultaneousGesture(DragGesture(minimumDistance: 0)
                         .onChanged { _ in
                             // onChanged fires continuously while held; only send once.
@@ -340,41 +411,68 @@ struct ContentView: View {
                             whistleDown = false
                             tm.whistle(false)
                         })
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(whistleDown ? Color.cyan : Color.blue)
-                    .foregroundColor(.white).cornerRadius(8)
 
-                Button("BELL: \(tm.bell ? "ON" : "OFF")") { tm.toggleBell() }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(tm.bell ? Color.yellow : Color.blue)
-                    .foregroundColor(tm.bell ? .black : .white).cornerRadius(8)
-            }.padding(.horizontal)
+                    Button { tm.toggleBell() } label: {
+                        ControlTile(title: tm.bell ? "Bell ON" : "Bell", icon: "bell.fill",
+                                    hint: "X", active: tm.bell, tint: .yellow)
+                    }
+                    Button { tm.toggleSmoke() } label: {
+                        ControlTile(title: tm.smoke ? "Smoke ON" : "Smoke", icon: "smoke.fill",
+                                    hint: "A", active: tm.smoke, tint: .gray)
+                    }
+                    Button { tm.toggleLights() } label: {
+                        ControlTile(title: tm.lights ? "Lights ON" : "Lights", icon: "lightbulb.fill",
+                                    hint: "Menu", active: tm.lights, tint: .yellow)
+                    }
+                    Button { tm.crewTalk() } label: {
+                        ControlTile(title: "CrewTalk", icon: "person.wave.2.fill", hint: "Y")
+                    }
+                    Button { tm.fireCoupler() } label: {
+                        ControlTile(title: "Coupler", icon: "link", hint: "R3")
+                    }
+                }
 
-            HStack(spacing: 12) {
-                Button("SMOKE: \(tm.smoke ? "ON" : "OFF")") { tm.toggleSmoke() }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(tm.smoke ? Color.yellow : Color.blue)
-                    .foregroundColor(tm.smoke ? .black : .white).cornerRadius(8)
-
-                Button("LIGHTS: \(tm.lights ? "ON" : "OFF")") { tm.toggleLights() }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(tm.lights ? Color.yellow : Color.blue)
-                    .foregroundColor(tm.lights ? .black : .white).cornerRadius(8)
-            }.padding(.horizontal)
-
-            HStack(spacing: 12) {
-                Button("CREWTALK (Y)") { tm.crewTalk() }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(Color.blue).foregroundColor(.white).cornerRadius(8)
-
-                Button("COUPLER (R3)") { tm.fireCoupler() }
-                    .frame(maxWidth: .infinity).padding(.vertical, 12)
-                    .background(Color.blue).foregroundColor(.white).cornerRadius(8)
-            }.padding(.horizontal)
+                Text(tm.debugLog)
+                    .font(.caption2).foregroundColor(.white.opacity(0.4))
+                }
+                // Only the controls dim when the train isn't connected; the header stays bright.
+                .buttonStyle(PressStyle())
+                .disabled(!tm.connected)
+                .opacity(tm.connected ? 1 : 0.45)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
         }
-        .padding(.vertical)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(red: 0.1, green: 0.15, blue: 0.25))
+        .background(
+            LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16),
+                                    Color(red: 0.10, green: 0.16, blue: 0.30)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+        )
+        .preferredColorScheme(.dark)
+    }
+
+    var header: some View {
+        VStack(spacing: 8) {
+            Text("READING & NORTHERN #425")
+                .font(.system(.headline, design: .rounded)).bold().foregroundColor(.white)
+                .padding(.top, 8)
+            HStack(spacing: 14) {
+                statusPill(color: tm.connected ? .green : .orange, text: tm.trainStatus)
+                statusPill(color: tm.controllerStatus.hasPrefix("Controller") ? .green : .gray,
+                           text: tm.controllerStatus)
+            }
+        }
+    }
+
+    func statusPill(color: Color, text: String) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(text).font(.caption).foregroundColor(.white.opacity(0.85)).lineLimit(1)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Color.white.opacity(0.08))
+        .clipShape(Capsule())
     }
 }
 
