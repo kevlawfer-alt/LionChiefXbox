@@ -8,7 +8,33 @@ jobs:
       - name: Generate Blue & Orange L Icon
         run: |
           mkdir -p Assets.xcassets/AppIcon.appiconset
-          swift -e 'import Cocoa; let img = NSImage(size: NSSize(width: 1024, height: 1024)); img.lockFocus(); NSColor(red: 0.08, green: 0.18, blue: 0.36, alpha: 1).setFill(); NSRect(x: 0, y: 0, width: 1024, height: 1024).fill(); let str = NSAttributedString(string: "L", attributes: [.font: NSFont.systemFont(ofSize: 720, weight: .black), .foregroundColor: NSColor(red: 0.98, green: 0.45, blue: 0.05, alpha: 1)]); let sz = str.size(); str.draw(at: NSPoint(x: (1024 - sz.width)/2, y: (1024 - sz.height)/2)); img.unlockFocus(); if let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) { try! png.write(to: URL(fileURLWithPath: "Assets.xcassets/AppIcon.appiconset/icon1024.png")) }'
+          python3 -c '
+          import subprocess, os
+          # Use sips + swift AppKit safely via file
+          code = """import AppKit
+          let size = NSSize(width: 1024, height: 1024)
+          let img = NSImage(size: size)
+          img.lockFocus()
+          NSColor(red: 0.08, green: 0.18, blue: 0.36, alpha: 1.0).setFill()
+          NSRect(origin: .zero, size: size).fill()
+          let style = NSMutableParagraphStyle()
+          style.alignment = .center
+          let attrs: [NSAttributedString.Key: Any] = [
+              .font: NSFont.boldSystemFont(ofSize: 720),
+              .foregroundColor: NSColor(red: 0.98, green: 0.45, blue: 0.05, alpha: 1.0),
+              .paragraphStyle: style
+          ]
+          let str = NSAttributedString(string: "L", attributes: attrs)
+          str.draw(in: NSRect(x: 0, y: 110, width: 1024, height: 820))
+          img.unlockFocus()
+          let tiff = img.tiffRepresentation!
+          let rep = NSBitmapImageRep(data: tiff)!
+          let png = rep.representation(using: .png, properties: [:])!
+          try! png.write(to: URL(fileURLWithPath: "Assets.xcassets/AppIcon.appiconset/icon1024.png"))
+          """
+          open("make_icon.swift", "w").write(code)
+          '
+          swift make_icon.swift
           printf '{"images":[{"filename":"icon1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > Assets.xcassets/AppIcon.appiconset/Contents.json
       - name: Install XcodeGen
         run: brew install xcodegen
