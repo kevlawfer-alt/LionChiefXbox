@@ -245,8 +245,8 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 Button("WHISTLE (RT)") {}
                     .simultaneousGesture(DragGesture(minimumDistance: 0)
-                        .onChanged { _ in tm.sendPacket(0x48, [1]) }
-                        .onEnded { _ in tm.sendPacket(0x48, [0]) })
+                        .onChanged { _ in tm.sendPacket(0x48, [UInt8(1)]) }
+                        .onEnded { _ in tm.sendPacket(0x48, [UInt8(0)]) })
                     .frame(maxWidth: .infinity).padding(.vertical, 12)
                     .background(Color.blue).foregroundColor(.white).cornerRadius(8)
 
