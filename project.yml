@@ -1,16 +1,23 @@
 name: LionChiefXbox
 options:
-  bundleIdPrefix: com.railfan
+  bundleIdPrefix: com.kevin
 targets:
   LionChiefXbox:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
-    sources: [Sources]
+    sources: [LionChiefApp.swift, Assets.xcassets]
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Info.plist
       properties:
         UILaunchScreen: {}
         NSBluetoothAlwaysUsageDescription: "Connects to your Lionel Reading & Northern #425 locomotive."
+        NSBluetoothPeripheralUsageDescription: "Connects to your Lionel locomotive over Bluetooth."
+        UIBackgroundModes:
+          - bluetooth-central
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad
+        GCSupportsControllerUserInteraction: true
