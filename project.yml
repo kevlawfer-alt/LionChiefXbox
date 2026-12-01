@@ -6,7 +6,15 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
-    sources: [LionChiefApp.swift, Assets.xcassets]
+    sources:
+      - path: .
+        excludes:
+          - "*.yml"
+          - "*.swift~"
+          - "make_icon.swift"
+          - "build/**"
+          - "Payload/**"
+          - "*.ipa"
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
