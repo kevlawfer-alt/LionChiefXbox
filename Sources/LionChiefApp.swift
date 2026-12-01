@@ -16,13 +16,39 @@ class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private var central: CBCentralManager!
     private var train: CBPeripheral?
     private var writeChar: CBCharacteristic?
+    private var stickY: Float = 0
+    private var rampTimer: Timer?
 
     let writeUUID = CBUUID(string: "08590f7e-db05-467e-8757-72f6faeb13d4")
 
     override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: nil)
+        GCController.shouldMonitorBackgroundEvents = true
+        central = CBCentralManager(delegate: self, queue: nil, options: [
+            CBCentralManagerOptionRestoreIdentifierKey: "com.kevin.lionchief.central"
+        ])
         setupGameController()
+        startRampTimer()
+    }
+
+    func startRampTimer() {
+        let timer = Timer(timeInterval: 0.22, repeats: true) { _ in
+            if self.stickY > 0.35 {
+                self.setSpeed(self.speed + 1)
+            } else if self.stickY < -0.35 {
+                self.setSpeed(self.speed - 1)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        rampTimer = timer
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String : Any]) {
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral], let p = peripherals.first {
+            train = p
+            train?.delegate = self
+            trainStatus = "Restored: \(p.name ?? "Train")"
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -90,8 +116,11 @@ class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 
     func setSpeed(_ s: Int) {
-        speed = max(0, min(31, s))
-        sendPacket(0x45, [UInt8(speed)])
+        let clamped = max(0, min(31, s))
+        if clamped != speed {
+            speed = clamped
+            sendPacket(0x45, [UInt8(speed)])
+        }
     }
 
     func setDirection(_ d: UInt8) {
@@ -143,6 +172,14 @@ class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         pad.buttonMenu.pressedChangedHandler = { _, _, pressed in
             if pressed { self.toggleLights() }
         }
+        pad.buttonOptions?.pressedChangedHandler = { _, _, pressed in
+            if pressed { self.toggleLights() }
+        }
+        if #available(iOS 15.0, *), let shareBtn = gc.physicalInputProfile.buttons[GCInputButtonShare] {
+            shareBtn.pressedChangedHandler = { _, _, pressed in
+                if pressed { self.toggleLights() }
+            }
+        }
         pad.rightThumbstickButton?.pressedChangedHandler = { _, _, pressed in
             if pressed { self.fireCoupler() }
         }
@@ -162,8 +199,7 @@ class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             if pressed { self.setSpeed(self.speed - 1) }
         }
         pad.leftThumbstick.yAxis.valueChangedHandler = { _, value in
-            if value > 0.4 { self.setSpeed(self.speed + 1) }
-            else if value < -0.4 { self.setSpeed(self.speed - 1) }
+            self.stickY = value
         }
     }
 }
