@@ -173,9 +173,27 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
     func setConsistMode(_ on: Bool) {
         guard on != consistOn else { return }
         trains.forEach { $0.stop() }; targetSpeed = 0; masterSpeed = 0; consistOn = on
+        // Nothing picked yet: start with every connected train so the controls work right away.
+        if on && members.isEmpty { trains.filter { $0.connected }.forEach { $0.setInConsist(true) } }
         if on { members.forEach { $0.setDirection(effectiveDirection($0, master: masterDirection)); $0.setSpeed(effectiveSpeed($0, master: masterSpeed)) } }
     }
-    func setInConsist(_ t: Train, _ on: Bool) { t.setInConsist(on); if consistOn && !on { t.stop() }; objectWillChange.send() }
+    func setInConsist(_ t: Train, _ on: Bool) {
+        t.setInConsist(on)
+        if consistOn {
+            if on {
+                // Joining a running consist: match its direction and speed right away.
+                t.setDirection(effectiveDirection(t, master: masterDirection))
+                t.setSpeed(effectiveSpeed(t, master: masterSpeed))
+            } else {
+                t.stop()
+            }
+        }
+        objectWillChange.send()
+    }
+    func selectTrain(_ id: UUID) {
+        selectedID = id
+        if !consistOn { targetSpeed = controlSpeed }
+    }
     func setTrim(_ t: Train, _ v: Int) { t.setTrim(v); if consistOn && t.inConsist { t.setSpeed(effectiveSpeed(t, master: masterSpeed)) } }
     func setReversed(_ t: Train, _ on: Bool) { t.setReversed(on); if consistOn && t.inConsist { t.setDirection(effectiveDirection(t, master: masterDirection)) } }
     func cycleSelection(_ step: Int) {
@@ -297,6 +315,93 @@ struct ContentView: View {
     @StateObject var tm = TrainManager()
     @State private var whistleDown = false; @State private var showAdd = false
     @State private var showRename = false; @State private var draftName = ""
+    @State private var showSetup = true
+
+    // MARK: Train strip (pick which train the controls act on)
+
+    var trainStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(tm.trains) { t in chip(t) }
+            }
+        }
+    }
+
+    func chip(_ t: Train) -> some View {
+        let selected = !tm.consistOn && tm.selected?.id == t.id
+        return Button { tm.selectTrain(t.id) } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle().fill(t.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
+                    Text(t.name).bold().lineLimit(1)
+                }
+                Text(t.connected ? "Speed \(t.speed)" : "Connecting…").font(.caption)
+                if t.inConsist { Text("IN CONSIST").font(.caption2).bold().foregroundColor(.mint) }
+            }
+            .padding(10)
+            .frame(minWidth: 118, alignment: .leading)
+            .foregroundColor(.white)
+            .background(selected ? Color.white.opacity(0.22) : Color.white.opacity(0.08))
+            .cornerRadius(12)
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? Color.mint : Color.clear, lineWidth: 2))
+        }
+    }
+
+    // MARK: Consist setup (which trains run together, speed trim, direction)
+
+    var setupTitle: String {
+        let n = tm.members.count
+        if n == 0 { return "Consist setup: no trains switched on" }
+        return "Consist setup: \(n) train" + (n == 1 ? "" : "s")
+    }
+
+    var consistSetup: some View {
+        DisclosureGroup(isExpanded: $showSetup) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Switch on the trains that run together. Trim speed-matches them: + runs a train faster than the master speed, − runs it slower. Use \"Runs backward\" for a train that faces the other way. Everything is remembered.")
+                    .font(.caption).foregroundColor(.white.opacity(0.6))
+                ForEach(tm.trains) { t in consistRow(t) }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text(setupTitle).font(.subheadline).bold().foregroundColor(.white)
+        }
+        .tint(.mint)
+        .padding(12)
+        .background(Color.white.opacity(0.08))
+        .cornerRadius(14)
+    }
+
+    func trimText(_ v: Int) -> String { v > 0 ? "+\(v)%" : "\(v)%" }
+
+    func consistRow(_ t: Train) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: Binding(get: { t.inConsist }, set: { tm.setInConsist(t, $0) })) {
+                HStack(spacing: 6) {
+                    Circle().fill(t.connected ? Color.green : Color.orange).frame(width: 8, height: 8)
+                    Text(t.name).bold().foregroundColor(.white)
+                    Spacer()
+                    Text(t.connected ? "now \(t.speed)" : "offline").font(.caption).foregroundColor(.white.opacity(0.6))
+                }
+            }
+            .tint(.mint)
+            if t.inConsist {
+                HStack(spacing: 8) {
+                    Text("Trim").font(.caption).foregroundColor(.white.opacity(0.8))
+                    Slider(value: Binding(get: { Double(t.trim) }, set: { tm.setTrim(t, Int($0)) }), in: -30...30, step: 1).tint(.mint)
+                    Text(trimText(t.trim)).font(.caption).monospacedDigit().foregroundColor(.white).frame(width: 48, alignment: .trailing)
+                }
+                HStack {
+                    Toggle("Runs backward", isOn: Binding(get: { t.reversed }, set: { tm.setReversed(t, $0) }))
+                        .font(.caption).foregroundColor(.white).tint(.mint)
+                    Button("Reset trim") { tm.setTrim(t, 0) }.font(.caption).foregroundColor(.mint)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.06))
+        .cornerRadius(12)
+    }
 
     var body: some View {
         ScrollView {
@@ -316,22 +421,13 @@ struct ContentView: View {
                     Spacer()
                     Button { showAdd = true } label: { Image(systemName: "plus.circle.fill").font(.title2).foregroundColor(.mint) }
                 }
+                if tm.trains.count > 1 { trainStrip }
                 if tm.trains.count > 1 {
                     Picker("Mode", selection: Binding(get: { tm.consistOn }, set: { tm.setConsistMode($0) })) { Text("Single").tag(false); Text("Consist (\(tm.members.count))").tag(true) }.pickerStyle(.segmented)
                 }
-                SpeedGauge(speed: tm.controlSpeed, target: tm.targetSpeed, coasting: tm.momentum > 0, label: "SPEED / 31")
+                if tm.consistOn { consistSetup }
+                SpeedGauge(speed: tm.controlSpeed, target: tm.targetSpeed, coasting: tm.momentum > 0, label: tm.consistOn ? "CONSIST · \(tm.members.count) TRAINS" : "SPEED / 31")
                 Slider(value: Binding(get: { Double(tm.momentum == 0 ? tm.controlSpeed : tm.targetSpeed) }, set: { tm.setSpeed(Int($0)) }), in: 0...31, step: 1).tint(.mint)
-                VStack(spacing: 10) {
-                    HStack {
-                        Label("Coasting", systemImage: "wind").font(.subheadline).bold().foregroundColor(.white); Spacer()
-                        Picker("Coasting", selection: $tm.momentum) { Text("Off").tag(0); Text("Low").tag(1); Text("Med").tag(2); Text("High").tag(3) }.pickerStyle(.segmented).frame(width: 210)
-                    }
-                    HStack(spacing: 10) {
-                        Image(systemName: tm.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundColor(.mint)
-                        Text("Vol \(tm.masterVolume)/7").font(.subheadline).bold().foregroundColor(.white).frame(width: 65, alignment: .leading)
-                        Slider(value: Binding(get: { Double(tm.masterVolume) }, set: { tm.setVolume(Int($0)) }), in: 0...7, step: 1).tint(.mint)
-                    }
-                }.padding(12).background(Color.white.opacity(0.08)).cornerRadius(14)
                 HStack(spacing: 12) {
                     Button { tm.setDirection(2) } label: { ControlTile(title: "Reverse", icon: "arrow.backward.circle.fill", hint: "LB", active: tm.controlDirection == 2, tint: .orange) }
                     Button { tm.setDirection(1) } label: { ControlTile(title: "Forward", icon: "arrow.forward.circle.fill", hint: "RB", active: tm.controlDirection == 1, tint: .green) }
@@ -348,6 +444,17 @@ struct ContentView: View {
                     Button { tm.crewTalk() } label: { ControlTile(title: "CrewTalk", icon: "person.wave.2.fill", hint: "Y") }
                     Button { tm.fireCoupler() } label: { ControlTile(title: "Coupler", icon: "link", hint: "R3") }
                 }
+                VStack(spacing: 10) {
+                    HStack {
+                        Label("Coasting", systemImage: "wind").font(.subheadline).bold().foregroundColor(.white); Spacer()
+                        Picker("Coasting", selection: $tm.momentum) { Text("Off").tag(0); Text("Low").tag(1); Text("Med").tag(2); Text("High").tag(3) }.pickerStyle(.segmented).frame(width: 210)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: tm.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundColor(.mint)
+                        Text("Vol \(tm.masterVolume)/7").font(.subheadline).bold().foregroundColor(.white).frame(width: 65, alignment: .leading)
+                        Slider(value: Binding(get: { Double(tm.masterVolume) }, set: { tm.setVolume(Int($0)) }), in: 0...7, step: 1).tint(.mint)
+                    }
+                }.padding(12).background(Color.white.opacity(0.08)).cornerRadius(14)
             }.padding()
         }.background(LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16), Color(red: 0.10, green: 0.16, blue: 0.30)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         .alert("Rename Locomotive", isPresented: $showRename) {
