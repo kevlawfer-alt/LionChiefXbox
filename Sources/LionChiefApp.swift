@@ -11,6 +11,18 @@ struct NearbyTrain: Identifiable {
     let rssi: Int
 }
 
+struct PresetMember: Codable {
+    var trainID: String
+    var trim: Int
+    var reversed: Bool
+}
+
+struct ConsistPreset: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var members: [PresetMember]
+}
+
 final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegate {
     let id: UUID
     let peripheral: CBPeripheral
@@ -25,6 +37,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
     @Published var trim = 0
     @Published var reversed = false
     @Published var inConsist = false
+    @Published var maxSpeed = 31
     var onReady: (() -> Void)?
 
     private var writeChar: CBCharacteristic?
@@ -40,6 +53,8 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
         trim = d.integer(forKey: "trim.\(id.uuidString)")
         reversed = d.bool(forKey: "rev.\(id.uuidString)")
         inConsist = d.bool(forKey: "cons.\(id.uuidString)")
+        let lim = d.integer(forKey: "max.\(id.uuidString)")
+        maxSpeed = lim == 0 ? 31 : max(1, min(31, lim))
         peripheral.delegate = self
     }
 
@@ -53,6 +68,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
     func setTrim(_ v: Int) { trim = max(-30, min(30, v)); UserDefaults.standard.set(trim, forKey: "trim.\(id.uuidString)") }
     func setReversed(_ v: Bool) { reversed = v; UserDefaults.standard.set(v, forKey: "rev.\(id.uuidString)") }
     func setInConsist(_ v: Bool) { inConsist = v; UserDefaults.standard.set(v, forKey: "cons.\(id.uuidString)") }
+    func setMaxSpeed(_ v: Int) { maxSpeed = max(1, min(31, v)); UserDefaults.standard.set(maxSpeed, forKey: "max.\(id.uuidString)") }
     func linkLost() { connected = false; writeChar = nil; queue.removeAll() }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
@@ -90,7 +106,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
         }
     }
 
-    func setSpeed(_ s: Int) { guard connected else { return }; let c = max(0, min(31, s)); if c != speed { speed = c; send(0x45, [UInt8(c)]) } }
+    func setSpeed(_ s: Int) { guard connected else { return }; let c = max(0, min(min(31, maxSpeed), s)); if c != speed { speed = c; send(0x45, [UInt8(c)]) } }
     func stop() { guard connected else { return }; speed = 0; send(0x45, [0x00]) }
     func setDirection(_ d: UInt8) { guard connected else { return }; direction = d; send(0x46, [d]) }
     func setBell(_ on: Bool) { guard connected else { return }; bell = on; send(0x47, [on ? 1 : 0]) }
@@ -114,6 +130,16 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
     @Published var momentum = 1
     @Published var targetSpeed = 0
     @Published var masterVolume = 5
+    @Published var presets: [ConsistPreset] = []
+    @Published var notice: String?
+    @Published var consistLimit: Int = {
+        let v = UserDefaults.standard.integer(forKey: "consistLimit")
+        return v == 0 ? 31 : max(1, min(31, v))
+    }()
+    @Published var autoStop: Bool = (UserDefaults.standard.object(forKey: "autoStop") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(autoStop, forKey: "autoStop") }
+    }
+    private let presetsKey = "consistPresets"
 
     private var central: CBCentralManager!
     private var found: [UUID: CBPeripheral] = [:]
@@ -126,6 +152,8 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
     private let savedKey = "savedTrains"
     override init() {
         super.init()
+        if let data = UserDefaults.standard.data(forKey: presetsKey),
+           let saved = try? JSONDecoder().decode([ConsistPreset].self, from: data) { presets = saved }
         GCController.shouldMonitorBackgroundEvents = true
         central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: "com.kevin.lionchief.central"])
         setupGameController(); startRampTimer(); startCoastTimer()
@@ -137,6 +165,9 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
     var canControl: Bool { !targets.isEmpty }
     var controlSpeed: Int { consistOn ? masterSpeed : (selected?.speed ?? 0) }
     var controlDirection: UInt8 { consistOn ? masterDirection : (selected?.direction ?? 1) }
+    var anyConnected: Bool { trains.contains { $0.connected } }
+    /// Highest speed the controls can ask for right now (consist limit, or the selected train's limit).
+    var speedLimit: Int { consistOn ? consistLimit : (selected?.maxSpeed ?? 31) }
 
     func effectiveSpeed(_ t: Train, master: Int) -> Int {
         guard master > 0 else { return 0 }
@@ -149,7 +180,12 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
         else { selected?.setSpeed(c) }
     }
 
-    func setSpeed(_ s: Int) { let c = max(0, min(31, s)); targetSpeed = c; if momentum == 0 { applySpeedNow(c) } }
+    func setSpeed(_ s: Int) { let c = max(0, min(speedLimit, s)); targetSpeed = c; if momentum == 0 { applySpeedNow(c) } }
+    func setMaxSpeed(_ t: Train, _ v: Int) { t.setMaxSpeed(v); if targetSpeed > speedLimit { setSpeed(speedLimit) } }
+    func setConsistLimit(_ v: Int) {
+        consistLimit = max(1, min(31, v)); UserDefaults.standard.set(consistLimit, forKey: "consistLimit")
+        if targetSpeed > speedLimit { setSpeed(speedLimit) }
+    }
     func setDirection(_ d: UInt8) {
         if consistOn { masterDirection = d; members.forEach { $0.setDirection(effectiveDirection($0, master: d)) } }
         else { selected?.setDirection(d) }
@@ -174,7 +210,7 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
         guard on != consistOn else { return }
         trains.forEach { $0.stop() }; targetSpeed = 0; masterSpeed = 0; consistOn = on
         // Nothing picked yet: start with every connected train so the controls work right away.
-        if on && members.isEmpty { trains.filter { $0.connected }.forEach { $0.setInConsist(true) } }
+        if on && !trains.contains(where: { $0.inConsist }) { trains.filter { $0.connected }.forEach { $0.setInConsist(true) } }
         if on { members.forEach { $0.setDirection(effectiveDirection($0, master: masterDirection)); $0.setSpeed(effectiveSpeed($0, master: masterSpeed)) } }
     }
     func setInConsist(_ t: Train, _ on: Bool) {
@@ -193,6 +229,34 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
     func selectTrain(_ id: UUID) {
         selectedID = id
         if !consistOn { targetSpeed = controlSpeed }
+    }
+
+    // MARK: Saved consists
+
+    private func persistPresets() {
+        if let d = try? JSONEncoder().encode(presets) { UserDefaults.standard.set(d, forKey: presetsKey) }
+    }
+    func savePreset(name: String) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = trains.filter { $0.inConsist }.map { PresetMember(trainID: $0.id.uuidString, trim: $0.trim, reversed: $0.reversed) }
+        guard !n.isEmpty, !list.isEmpty else { return }
+        presets.removeAll { $0.name == n }
+        presets.append(ConsistPreset(name: n, members: list))
+        persistPresets()
+    }
+    func applyPreset(_ p: ConsistPreset) {
+        for t in trains {
+            if let m = p.members.first(where: { $0.trainID == t.id.uuidString }) {
+                setInConsist(t, true); setTrim(t, m.trim); setReversed(t, m.reversed)
+            } else {
+                setInConsist(t, false)
+            }
+        }
+        if !consistOn { setConsistMode(true) }
+    }
+    func deletePreset(_ p: ConsistPreset) {
+        presets.removeAll { $0.id == p.id }
+        persistPresets()
     }
     func setTrim(_ t: Train, _ v: Int) { t.setTrim(v); if consistOn && t.inConsist { t.setSpeed(effectiveSpeed(t, master: masterSpeed)) } }
     func setReversed(_ t: Train, _ on: Bool) { t.setReversed(on); if consistOn && t.inConsist { t.setDirection(effectiveDirection(t, master: masterDirection)) } }
@@ -260,7 +324,17 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
     }
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) { p.discoverServices(nil) }
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { if trains.contains(where: { $0.id == p.identifier }) { central.connect(p) } }
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) { guard let t = trains.first(where: { $0.id == p.identifier }) else { return }; t.linkLost(); central.connect(p) }
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard let t = trains.first(where: { $0.id == p.identifier }) else { return }
+        let wasRunning = t.speed > 0, wasInConsist = t.inConsist
+        t.linkLost(); central.connect(p)
+        // A consist with a missing member would pull apart, so stop the others.
+        if autoStop && consistOn && wasInConsist && wasRunning {
+            targetSpeed = 0; masterSpeed = 0; members.forEach { $0.stop() }
+            notice = "Lost connection to \(t.name). The rest of the consist was stopped."
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
+    }
 
     func setupGameController() {
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] _ in self?.bindController() }
@@ -316,6 +390,8 @@ struct ContentView: View {
     @State private var whistleDown = false; @State private var showAdd = false
     @State private var showRename = false; @State private var draftName = ""
     @State private var showSetup = true
+    @State private var showSavePreset = false; @State private var presetName = ""
+    private let speedPresets: [(name: String, value: Int)] = [("Stop", 0), ("Slow", 8), ("Cruise", 16), ("Fast", 26)]
 
     // MARK: Train strip (pick which train the controls act on)
 
@@ -361,6 +437,10 @@ struct ContentView: View {
                 Text("Switch on the trains that run together. Trim speed-matches them: + runs a train faster than the master speed, − runs it slower. Use \"Runs backward\" for a train that faces the other way. Everything is remembered.")
                     .font(.caption).foregroundColor(.white.opacity(0.6))
                 ForEach(tm.trains) { t in consistRow(t) }
+                Button { presetName = ""; showSavePreset = true } label: {
+                    Label("Save this consist", systemImage: "square.and.arrow.down").font(.footnote).bold().foregroundColor(.mint)
+                }
+                .disabled(tm.members.isEmpty)
             }
             .padding(.top, 8)
         } label: {
@@ -370,6 +450,11 @@ struct ContentView: View {
         .padding(12)
         .background(Color.white.opacity(0.08))
         .cornerRadius(14)
+        .alert("Save consist", isPresented: $showSavePreset) {
+            TextField("e.g. Freight pair", text: $presetName)
+            Button("Save") { tm.savePreset(name: presetName) }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
     func trimText(_ v: Int) -> String { v > 0 ? "+\(v)%" : "\(v)%" }
@@ -403,60 +488,163 @@ struct ContentView: View {
         .cornerRadius(12)
     }
 
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                HStack {
-                    Button {
-                        if let t = tm.selected { draftName = t.name; showRename = true }
-                    } label: {
-                        VStack(alignment: .leading) {
-                            HStack(spacing: 6) {
-                                Text(tm.selected?.name ?? "LionChief Cab").font(.headline).foregroundColor(.white)
-                                if tm.selected != nil { Image(systemName: "pencil").font(.caption).foregroundColor(.mint) }
-                            }
-                            Text("\(tm.bluetoothStatus) • \(tm.controllerStatus)").font(.caption).foregroundColor(.white.opacity(0.65))
+    // MARK: Notice, saved consists
+
+    func noticeBanner(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(text).font(.footnote).bold()
+            Spacer()
+            Button { tm.notice = nil } label: { Image(systemName: "xmark") }
+        }
+        .padding(12).foregroundColor(.black).background(Color.orange).cornerRadius(14)
+    }
+
+    var presetsRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("SAVED CONSISTS").font(.caption).bold().foregroundColor(.white.opacity(0.5))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(tm.presets) { p in
+                        Button { tm.applyPreset(p) } label: {
+                            Text(p.name).font(.footnote).bold()
+                                .padding(.horizontal, 14).padding(.vertical, 10)
+                                .foregroundColor(.white).background(Color.white.opacity(0.12)).clipShape(Capsule())
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) { tm.deletePreset(p) } label: { Label("Delete \(p.name)", systemImage: "trash") }
                         }
                     }
-                    Spacer()
-                    Button { showAdd = true } label: { Image(systemName: "plus.circle.fill").font(.title2).foregroundColor(.mint) }
                 }
-                if tm.trains.count > 1 { trainStrip }
-                if tm.trains.count > 1 {
-                    Picker("Mode", selection: Binding(get: { tm.consistOn }, set: { tm.setConsistMode($0) })) { Text("Single").tag(false); Text("Consist (\(tm.members.count))").tag(true) }.pickerStyle(.segmented)
-                }
-                if tm.consistOn { consistSetup }
-                SpeedGauge(speed: tm.controlSpeed, target: tm.targetSpeed, coasting: tm.momentum > 0, label: tm.consistOn ? "CONSIST · \(tm.members.count) TRAINS" : "SPEED / 31")
-                Slider(value: Binding(get: { Double(tm.momentum == 0 ? tm.controlSpeed : tm.targetSpeed) }, set: { tm.setSpeed(Int($0)) }), in: 0...31, step: 1).tint(.mint)
-                HStack(spacing: 12) {
-                    Button { tm.setDirection(2) } label: { ControlTile(title: "Reverse", icon: "arrow.backward.circle.fill", hint: "LB", active: tm.controlDirection == 2, tint: .orange) }
-                    Button { tm.setDirection(1) } label: { ControlTile(title: "Forward", icon: "arrow.forward.circle.fill", hint: "RB", active: tm.controlDirection == 1, tint: .green) }
-                }
-                Button { tm.emergencyStop() } label: {
-                    HStack { Image(systemName: "exclamationmark.octagon.fill"); Text("EMERGENCY STOP (B)").bold() }.frame(maxWidth: .infinity, minHeight: 54).foregroundColor(.white).background(Color.red).cornerRadius(16)
-                }
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                    Button {} label: { ControlTile(title: "Whistle", icon: "speaker.wave.3.fill", hint: "RT", active: whistleDown, tint: .cyan) }
-                        .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in if !whistleDown { whistleDown = true; tm.whistle(true) } }.onEnded { _ in whistleDown = false; tm.whistle(false) })
-                    Button { tm.toggleBell() } label: { ControlTile(title: (tm.targets.first?.bell ?? false) ? "Bell ON" : "Bell", icon: "bell.fill", hint: "X", active: tm.targets.first?.bell ?? false, tint: .yellow) }
-                    Button { tm.toggleSmoke() } label: { ControlTile(title: (tm.targets.first?.smoke ?? false) ? "Smoke ON" : "Smoke", icon: "smoke.fill", hint: "A", active: tm.targets.first?.smoke ?? false, tint: .gray) }
-                    Button { tm.toggleLights() } label: { ControlTile(title: (tm.targets.first?.lights ?? true) ? "Lights ON" : "Lights", icon: "lightbulb.fill", hint: "Share/Menu", active: tm.targets.first?.lights ?? true, tint: .yellow) }
-                    Button { tm.crewTalk() } label: { ControlTile(title: "CrewTalk", icon: "person.wave.2.fill", hint: "Y") }
-                    Button { tm.fireCoupler() } label: { ControlTile(title: "Coupler", icon: "link", hint: "R3") }
-                }
-                VStack(spacing: 10) {
-                    HStack {
-                        Label("Coasting", systemImage: "wind").font(.subheadline).bold().foregroundColor(.white); Spacer()
-                        Picker("Coasting", selection: $tm.momentum) { Text("Off").tag(0); Text("Low").tag(1); Text("Med").tag(2); Text("High").tag(3) }.pickerStyle(.segmented).frame(width: 210)
+            }
+            Text("Tap to load a saved consist. Press and hold to delete it.").font(.caption2).foregroundColor(.white.opacity(0.4))
+        }
+    }
+
+    // MARK: Main sections
+
+    var headerBar: some View {
+        HStack {
+            Button {
+                if let t = tm.selected { draftName = t.name; showRename = true }
+            } label: {
+                VStack(alignment: .leading) {
+                    HStack(spacing: 6) {
+                        Text(tm.selected?.name ?? "LionChief Cab").font(.headline).foregroundColor(.white)
+                        if tm.selected != nil { Image(systemName: "pencil").font(.caption).foregroundColor(.mint) }
                     }
-                    HStack(spacing: 10) {
-                        Image(systemName: tm.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundColor(.mint)
-                        Text("Vol \(tm.masterVolume)/7").font(.subheadline).bold().foregroundColor(.white).frame(width: 65, alignment: .leading)
-                        Slider(value: Binding(get: { Double(tm.masterVolume) }, set: { tm.setVolume(Int($0)) }), in: 0...7, step: 1).tint(.mint)
+                    Text("\(tm.bluetoothStatus) • \(tm.controllerStatus)").font(.caption).foregroundColor(.white.opacity(0.65))
+                }
+            }
+            Spacer()
+            Button { showAdd = true } label: { Image(systemName: "plus.circle.fill").font(.title2).foregroundColor(.mint) }
+        }
+    }
+
+    var modePicker: some View {
+        Picker("Mode", selection: Binding(get: { tm.consistOn }, set: { tm.setConsistMode($0) })) {
+            Text("Single").tag(false); Text("Consist (\(tm.members.count))").tag(true)
+        }.pickerStyle(.segmented)
+    }
+
+    var speedBlock: some View {
+        VStack(spacing: 14) {
+            SpeedGauge(speed: tm.controlSpeed, target: tm.targetSpeed, coasting: tm.momentum > 0, label: tm.consistOn ? "CONSIST · \(tm.members.count) TRAINS" : "SPEED / 31")
+            Slider(value: Binding(get: { Double(tm.momentum == 0 ? tm.controlSpeed : tm.targetSpeed) }, set: { tm.setSpeed(Int($0)) }), in: 0...Double(tm.speedLimit), step: 1).tint(.mint)
+            HStack(spacing: 8) {
+                ForEach(0..<speedPresets.count, id: \.self) { i in
+                    Button { tm.setSpeed(speedPresets[i].value) } label: {
+                        Text(speedPresets[i].name).font(.footnote).bold()
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .foregroundColor(.white).background(Color.white.opacity(0.10)).clipShape(Capsule())
                     }
-                }.padding(12).background(Color.white.opacity(0.08)).cornerRadius(14)
-            }.padding()
-        }.background(LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16), Color(red: 0.10, green: 0.16, blue: 0.30)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                }
+            }
+            HStack(spacing: 12) {
+                Button { tm.setDirection(2) } label: { ControlTile(title: "Reverse", icon: "arrow.backward.circle.fill", hint: "LB", active: tm.controlDirection == 2, tint: .orange) }
+                Button { tm.setDirection(1) } label: { ControlTile(title: "Forward", icon: "arrow.forward.circle.fill", hint: "RB", active: tm.controlDirection == 1, tint: .green) }
+            }
+            Button { tm.emergencyStop() } label: {
+                HStack { Image(systemName: "exclamationmark.octagon.fill"); Text("EMERGENCY STOP (B)").bold() }.frame(maxWidth: .infinity, minHeight: 54).foregroundColor(.white).background(Color.red).cornerRadius(16)
+            }
+        }
+    }
+
+    var buttonGrid: some View {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
+            Button {} label: { ControlTile(title: "Whistle", icon: "speaker.wave.3.fill", hint: "RT", active: whistleDown, tint: .cyan) }
+                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in if !whistleDown { whistleDown = true; tm.whistle(true) } }.onEnded { _ in whistleDown = false; tm.whistle(false) })
+            Button { tm.toggleBell() } label: { ControlTile(title: (tm.targets.first?.bell ?? false) ? "Bell ON" : "Bell", icon: "bell.fill", hint: "X", active: tm.targets.first?.bell ?? false, tint: .yellow) }
+            Button { tm.toggleSmoke() } label: { ControlTile(title: (tm.targets.first?.smoke ?? false) ? "Smoke ON" : "Smoke", icon: "smoke.fill", hint: "A", active: tm.targets.first?.smoke ?? false, tint: .gray) }
+            Button { tm.toggleLights() } label: { ControlTile(title: (tm.targets.first?.lights ?? true) ? "Lights ON" : "Lights", icon: "lightbulb.fill", hint: "Share/Menu", active: tm.targets.first?.lights ?? true, tint: .yellow) }
+            Button { tm.crewTalk() } label: { ControlTile(title: "CrewTalk", icon: "person.wave.2.fill", hint: "Y") }
+            Button { tm.fireCoupler() } label: { ControlTile(title: "Coupler", icon: "link", hint: "R3") }
+        }
+    }
+
+    var limitTitle: String {
+        if tm.consistOn { return "Consist speed limit: \(tm.consistLimit) / 31" }
+        let who = tm.selected?.name ?? "train"
+        return "Speed limit, \(who): \(tm.speedLimit) / 31"
+    }
+
+    var settingsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Coasting", systemImage: "wind").font(.subheadline).bold().foregroundColor(.white); Spacer()
+                Picker("Coasting", selection: $tm.momentum) { Text("Off").tag(0); Text("Low").tag(1); Text("Med").tag(2); Text("High").tag(3) }.pickerStyle(.segmented).frame(width: 210)
+            }
+            HStack(spacing: 10) {
+                Image(systemName: tm.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundColor(.mint)
+                Text("Vol \(tm.masterVolume)/7").font(.subheadline).bold().foregroundColor(.white).frame(width: 65, alignment: .leading)
+                Slider(value: Binding(get: { Double(tm.masterVolume) }, set: { tm.setVolume(Int($0)) }), in: 0...7, step: 1).tint(.mint)
+            }
+            if tm.selected != nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(limitTitle).font(.subheadline).bold().foregroundColor(.white)
+                    Slider(value: Binding(get: { Double(tm.speedLimit) }, set: { v in
+                        if tm.consistOn { tm.setConsistLimit(Int(v)) } else if let t = tm.selected { tm.setMaxSpeed(t, Int(v)) }
+                    }), in: 1...31, step: 1).tint(.mint)
+                    Text(tm.consistOn ? "Caps the whole consist. To limit one train, select it in Single mode." : "This train never goes faster than this, from the screen or the controller.")
+                        .font(.caption2).foregroundColor(.white.opacity(0.5))
+                }
+            }
+            if tm.trains.count > 1 {
+                Toggle("Stop the consist if a train loses signal", isOn: $tm.autoStop)
+                    .font(.caption).foregroundColor(.white).tint(.mint)
+            }
+        }
+        .padding(12).background(Color.white.opacity(0.08)).cornerRadius(14)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ScrollView {
+                VStack(spacing: 14) {
+                    headerBar
+                    if let n = tm.notice { noticeBanner(n) }
+                    if tm.trains.count > 1 { trainStrip }
+                    if tm.trains.count > 1 { modePicker }
+                    if tm.trains.count > 1 && !tm.presets.isEmpty { presetsRow }
+                    if tm.consistOn { consistSetup }
+                    if geo.size.width > 650 {
+                        // Wide screen (iPad or phone on its side): two columns.
+                        HStack(alignment: .top, spacing: 16) {
+                            VStack(spacing: 14) { speedBlock }.frame(maxWidth: .infinity)
+                            VStack(spacing: 14) { buttonGrid; settingsCard }.frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        speedBlock
+                        buttonGrid
+                        settingsCard
+                    }
+                }
+                .padding()
+                .frame(maxWidth: 1100)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .background(LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16), Color(red: 0.10, green: 0.16, blue: 0.30)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         .alert("Rename Locomotive", isPresented: $showRename) {
             TextField("e.g. Reading & Northern #425", text: $draftName)
             Button("Save") { tm.selected?.setCustomName(draftName); tm.objectWillChange.send() }
@@ -469,6 +657,9 @@ struct ContentView: View {
                 Spacer()
             }.padding(20).background(Color(red: 0.08, green: 0.13, blue: 0.25).ignoresSafeArea()).onAppear { tm.refreshNearby() }
         }
+        // Keep the screen awake while a train is connected, so the phone doesn't lock mid-run.
+        .onAppear { UIApplication.shared.isIdleTimerDisabled = tm.anyConnected }
+        .onChange(of: tm.anyConnected) { on in UIApplication.shared.isIdleTimerDisabled = on }
     }
 }
 
