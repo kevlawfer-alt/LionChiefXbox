@@ -362,12 +362,24 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
         pad.leftThumbstick.yAxis.valueChangedHandler = { [weak self] _, v in self?.stickY = v }
     }
 }
+/// Makes the whole drawn area of a button tappable, and shows a press effect so you can see what registered.
+struct TileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
+    }
+}
+
 struct ControlTile: View {
     let title: String; let icon: String; var hint: String = ""; var active = false; var tint: Color = .blue
     var body: some View {
         VStack(spacing: 6) { Image(systemName: icon).font(.title2); Text(title).font(.subheadline).bold(); if !hint.isEmpty { Text(hint).font(.caption2).opacity(0.75) } }
             .frame(maxWidth: .infinity, minHeight: 72).foregroundColor(active && tint == .yellow ? .black : .white)
             .background(active ? tint : Color.white.opacity(0.12)).clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
@@ -495,7 +507,7 @@ struct ContentView: View {
             Image(systemName: "exclamationmark.triangle.fill")
             Text(text).font(.footnote).bold()
             Spacer()
-            Button { tm.notice = nil } label: { Image(systemName: "xmark") }
+            Button { tm.notice = nil } label: { Image(systemName: "xmark").frame(width: 40, height: 40) }
         }
         .padding(12).foregroundColor(.black).background(Color.orange).cornerRadius(14)
     }
@@ -537,7 +549,7 @@ struct ContentView: View {
                 }
             }
             Spacer()
-            Button { showAdd = true } label: { Image(systemName: "plus.circle.fill").font(.title2).foregroundColor(.mint) }
+            Button { showAdd = true } label: { Image(systemName: "plus.circle.fill").font(.title2).foregroundColor(.mint).frame(width: 48, height: 48) }
         }
     }
 
@@ -555,7 +567,7 @@ struct ContentView: View {
                 ForEach(0..<speedPresets.count, id: \.self) { i in
                     Button { tm.setSpeed(speedPresets[i].value) } label: {
                         Text(speedPresets[i].name).font(.footnote).bold()
-                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .frame(maxWidth: .infinity, minHeight: 46)
                             .foregroundColor(.white).background(Color.white.opacity(0.10)).clipShape(Capsule())
                     }
                 }
@@ -572,8 +584,9 @@ struct ContentView: View {
 
     var buttonGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-            Button {} label: { ControlTile(title: "Whistle", icon: "speaker.wave.3.fill", hint: "RT", active: whistleDown, tint: .cyan) }
-                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in if !whistleDown { whistleDown = true; tm.whistle(true) } }.onEnded { _ in whistleDown = false; tm.whistle(false) })
+            ControlTile(title: "Whistle", icon: "speaker.wave.3.fill", hint: "RT (hold)", active: whistleDown, tint: .cyan)
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in if !whistleDown { whistleDown = true; tm.whistle(true) } }.onEnded { _ in whistleDown = false; tm.whistle(false) })
             Button { tm.toggleBell() } label: { ControlTile(title: (tm.targets.first?.bell ?? false) ? "Bell ON" : "Bell", icon: "bell.fill", hint: "X", active: tm.targets.first?.bell ?? false, tint: .yellow) }
             Button { tm.toggleSmoke() } label: { ControlTile(title: (tm.targets.first?.smoke ?? false) ? "Smoke ON" : "Smoke", icon: "smoke.fill", hint: "A", active: tm.targets.first?.smoke ?? false, tint: .gray) }
             Button { tm.toggleLights() } label: { ControlTile(title: (tm.targets.first?.lights ?? true) ? "Lights ON" : "Lights", icon: "lightbulb.fill", hint: "Share/Menu", active: tm.targets.first?.lights ?? true, tint: .yellow) }
@@ -642,6 +655,7 @@ struct ContentView: View {
                 .padding()
                 .frame(maxWidth: 1100)
                 .frame(maxWidth: .infinity)
+                .buttonStyle(TileButtonStyle())
             }
         }
         .background(LinearGradient(colors: [Color(red: 0.05, green: 0.08, blue: 0.16), Color(red: 0.10, green: 0.16, blue: 0.30)], startPoint: .top, endPoint: .bottom).ignoresSafeArea())
