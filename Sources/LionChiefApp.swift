@@ -31,7 +31,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
     @Published var speed = 0
     @Published var direction: UInt8 = 1
     @Published var bell = false
-    @Published var smoke = false
+    @Published var smoke = true
     @Published var lights = true
     @Published var volume = 5
     @Published var trim = 0
@@ -55,6 +55,8 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
         inConsist = d.bool(forKey: "cons.\(id.uuidString)")
         let lim = d.integer(forKey: "max.\(id.uuidString)")
         maxSpeed = lim == 0 ? 31 : max(1, min(31, lim))
+        let vol = d.integer(forKey: "vol.\(id.uuidString)")
+        volume = vol == 0 ? 5 : max(1, min(7, vol))
         peripheral.delegate = self
     }
 
@@ -78,7 +80,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         for c in service.characteristics ?? [] where c.uuid == trainWriteUUID {
             writeChar = c; connected = true; speed = 0
-            send(0x45, [0x00]); send(0x46, [direction]); onReady?()
+            send(0x45, [0x00]); send(0x46, [direction]); send(0x4B, [UInt8(volume)]); send(0x50, [smoke ? 1 : 0]); onReady?()
         }
     }
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) { flush() }
@@ -90,7 +92,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
         let cs = UInt8((256 - (sum % 256)) % 256)
         payload.insert(0x00, at: 0); payload.append(cs)
         let data = Data(payload)
-        if let i = queue.firstIndex(where: { $0.cmd == cmd && (cmd == 0x45 || cmd == 0x4C) }) {
+        if let i = queue.firstIndex(where: { $0.cmd == cmd && (cmd == 0x45 || cmd == 0x4B) }) {
             queue[i] = (cmd, data)
         } else { queue.append((cmd, data)) }
         flush()
@@ -112,7 +114,7 @@ final class Train: NSObject, ObservableObject, Identifiable, CBPeripheralDelegat
     func setBell(_ on: Bool) { guard connected else { return }; bell = on; send(0x47, [on ? 1 : 0]) }
     func setSmoke(_ on: Bool) { guard connected else { return }; smoke = on; send(0x50, [on ? 1 : 0]) }
     func setLights(_ on: Bool) { guard connected else { return }; lights = on; send(0x51, [on ? 1 : 0]) }
-    func setVolume(_ v: Int) { guard connected else { return }; let c = max(0, min(7, v)); volume = c; send(0x4C, [UInt8(c)]) }
+    func setVolume(_ v: Int) { guard connected else { return }; let c = max(1, min(7, v)); volume = c; UserDefaults.standard.set(c, forKey: "vol.\(id.uuidString)"); send(0x4B, [UInt8(c)]) }
     func whistle(_ on: Bool) { guard connected else { return }; send(0x48, [on ? 1 : 0]) }
     func crewTalk() { guard connected else { return }; send(0x4D, [0x00, 0x00]) }
     func coupler() { guard connected else { return }; send(0x4A, [0x01]); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.send(0x4A, [0x00]) } }
@@ -190,7 +192,8 @@ final class TrainManager: NSObject, ObservableObject, CBCentralManagerDelegate {
         if consistOn { masterDirection = d; members.forEach { $0.setDirection(effectiveDirection($0, master: d)) } }
         else { selected?.setDirection(d) }
     }
-    func setVolume(_ v: Int) { let c = max(0, min(7, v)); masterVolume = c; targets.forEach { $0.setVolume(c) } }
+    func setVolume(_ v: Int) { let c = max(1, min(7, v)); masterVolume = c; targets.forEach { $0.setVolume(c) } }
+    var controlVolume: Int { targets.first?.volume ?? masterVolume }
     func toggleBell() { let n = !(targets.first?.bell ?? false); targets.forEach { $0.setBell(n) } }
     func toggleSmoke() { let n = !(targets.first?.smoke ?? false); targets.forEach { $0.setSmoke(n) } }
     func toggleLights() { let n = !(targets.first?.lights ?? true); targets.forEach { $0.setLights(n) } }
@@ -485,7 +488,7 @@ struct ContentView: View {
             if t.inConsist {
                 HStack(spacing: 8) {
                     Text("Trim").font(.caption).foregroundColor(.white.opacity(0.8))
-                    Slider(value: Binding(get: { Double(t.trim) }, set: { tm.setTrim(t, Int($0)) }), in: -30...30, step: 1).tint(.mint)
+                    Slider(value: Binding(get: { Double(t.trim) }, set: { tm.setTrim(t, Int($0.rounded())) }), in: -30...30, step: 1).tint(.mint)
                     Text(trimText(t.trim)).font(.caption).monospacedDigit().foregroundColor(.white).frame(width: 48, alignment: .trailing)
                 }
                 HStack {
@@ -562,7 +565,7 @@ struct ContentView: View {
     var speedBlock: some View {
         VStack(spacing: 14) {
             SpeedGauge(speed: tm.controlSpeed, target: tm.targetSpeed, coasting: tm.momentum > 0, label: tm.consistOn ? "CONSIST · \(tm.members.count) TRAINS" : "SPEED / 31")
-            Slider(value: Binding(get: { Double(tm.momentum == 0 ? tm.controlSpeed : tm.targetSpeed) }, set: { tm.setSpeed(Int($0)) }), in: 0...Double(tm.speedLimit), step: 1).tint(.mint)
+            Slider(value: Binding(get: { Double(tm.momentum == 0 ? tm.controlSpeed : tm.targetSpeed) }, set: { tm.setSpeed(Int($0.rounded())) }), in: 0...Double(tm.speedLimit), step: 1).tint(.mint)
             HStack(spacing: 8) {
                 ForEach(0..<speedPresets.count, id: \.self) { i in
                     Button { tm.setSpeed(speedPresets[i].value) } label: {
@@ -608,15 +611,15 @@ struct ContentView: View {
                 Picker("Coasting", selection: $tm.momentum) { Text("Off").tag(0); Text("Low").tag(1); Text("Med").tag(2); Text("High").tag(3) }.pickerStyle(.segmented).frame(width: 210)
             }
             HStack(spacing: 10) {
-                Image(systemName: tm.masterVolume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").foregroundColor(.mint)
-                Text("Vol \(tm.masterVolume)/7").font(.subheadline).bold().foregroundColor(.white).frame(width: 65, alignment: .leading)
-                Slider(value: Binding(get: { Double(tm.masterVolume) }, set: { tm.setVolume(Int($0)) }), in: 0...7, step: 1).tint(.mint)
+                Image(systemName: "speaker.wave.2.fill").foregroundColor(.mint)
+                Text("Vol \(tm.controlVolume)/7").font(.subheadline).bold().foregroundColor(.white).frame(width: 65, alignment: .leading)
+                Slider(value: Binding(get: { Double(tm.controlVolume) }, set: { tm.setVolume(Int($0.rounded())) }), in: 1...7, step: 1).tint(.mint)
             }
             if tm.selected != nil {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(limitTitle).font(.subheadline).bold().foregroundColor(.white)
                     Slider(value: Binding(get: { Double(tm.speedLimit) }, set: { v in
-                        if tm.consistOn { tm.setConsistLimit(Int(v)) } else if let t = tm.selected { tm.setMaxSpeed(t, Int(v)) }
+                        if tm.consistOn { tm.setConsistLimit(Int(v.rounded())) } else if let t = tm.selected { tm.setMaxSpeed(t, Int(v.rounded())) }
                     }), in: 1...31, step: 1).tint(.mint)
                     Text(tm.consistOn ? "Caps the whole consist. To limit one train, select it in Single mode." : "This train never goes faster than this, from the screen or the controller.")
                         .font(.caption2).foregroundColor(.white.opacity(0.5))
